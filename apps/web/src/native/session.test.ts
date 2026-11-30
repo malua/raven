@@ -6,11 +6,12 @@ import { rejectedExchange, type StoredTokens } from "./auth"
 const site: Site = { url: "https://a.com", name: "A", sitename: "a.com", clientId: "C", ravenVersion: "3.0.0" }
 const HOUR = 3600_000
 
-const makeDeps = (tokens: StoredTokens | null, refreshed?: StoredTokens | Error) => {
+const makeDeps = (tokens: StoredTokens | null, refreshed?: StoredTokens | Error, headers = {}) => {
     const store = new Map<string, StoredTokens>()
     if (tokens) store.set(site.url, tokens)
     const deps: SessionDeps = {
         getTokens: vi.fn(async (url) => store.get(url) ?? null),
+        getHeaders: vi.fn(async () => headers),
         refresh: vi.fn(async () => {
             if (refreshed instanceof Error) throw refreshed
             if (!refreshed) throw new Error("no refresh configured")
@@ -34,6 +35,13 @@ describe("startSession", () => {
         await vi.advanceTimersByTimeAsync(0.8 * HOUR + 1)
         expect(deps.refresh).toHaveBeenCalledTimes(1)
         expect(activeSession()?.getToken()).toBe("AT2")
+    })
+    it("carries the site's own headers, and refreshes with them", async () => {
+        const headers = { "X-Gate": "1" }
+        const deps = makeDeps({ accessToken: "AT", refreshToken: "RT", expiresAt: 1_000_000 + 60_000 }, { accessToken: "AT2", refreshToken: "RT", expiresAt: 1_000_000 + HOUR }, headers)
+        const session = await startSession(site, deps) as ActiveSession
+        expect(session.headers).toEqual(headers)
+        expect(deps.refresh).toHaveBeenCalledWith(site.url, site.clientId, headers)
     })
     it("refreshes first when the token is within five minutes of expiry", async () => {
         const deps = makeDeps({ accessToken: "AT", refreshToken: "RT", expiresAt: 1_000_000 + 60_000 }, { accessToken: "AT2", refreshToken: "RT", expiresAt: 1_000_000 + HOUR })

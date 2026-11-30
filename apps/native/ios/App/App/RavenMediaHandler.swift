@@ -2,13 +2,15 @@ import Foundation
 import UniformTypeIdentifiers
 import WebKit
 
-/// Serves raven-media://<folder>/<file>?src=<site url>: the bearer goes only to the session's origin.
+/// Serves raven-media://<folder>/<file>?src=<site url>: the bearer and the site's headers go only to the session's origin.
 /// WebKit's player asks a custom scheme for a few kilobytes at a time; answered from the network one
 /// by one, playback falls behind, so the site is read in blocks ahead of it and answered from memory.
-final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
+final class RavenMediaHandler: NSObject, WKURLSchemeHandler, URLSessionTaskDelegate {
     static let shared = RavenMediaHandler()
     var origin = ""
     var token = ""
+    /// The site's own request headers (apps/web/src/native/siteHeaders/store.ts).
+    var headers: [String: String] = [:]
 
     // Blocks are fetched this size, and this many are kept ahead of the last one asked for.
     private static let block = 1 << 20
@@ -27,7 +29,7 @@ final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
         let configuration = URLSessionConfiguration.default
         // Blocks are kept here already; a second copy in the URL cache would only cost memory.
         configuration.urlCache = nil
-        return URLSession(configuration: configuration, delegate: nil, delegateQueue: queue)
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
     }()
     // File writes stay off the main thread.
     private let disk = DispatchQueue(label: "raven.media.disk")
@@ -77,14 +79,21 @@ final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
         }
         let delivery = Delivery(scheme: schemeTask)
         live[ObjectIdentifier(schemeTask)] = delivery
-        let bearer = token
-        net.async { self.serve(delivery, file: self.file(src: srcURL, target: target), range: range, bearer: bearer) }
+        // Taken now, on main: a refresh while the blocks are on their way must not mix two sessions.
+        let auth = headers.merging(["Authorization": "Bearer \(token)"]) { _, own in own }
+        net.async { self.serve(delivery, file: self.file(src: srcURL, target: target), range: range, auth: auth) }
     }
 
     // WebKit stops a task it has abandoned (scrolled away, seek). The blocks already on their way
     // are still worth having: they are the read-ahead for the next request.
     func webView(_ webView: WKWebView, stop schemeTask: WKURLSchemeTask) {
         live.removeValue(forKey: ObjectIdentifier(schemeTask))?.stopped = true
+    }
+
+    // A redirect off the site's origin goes on with Range alone: never the bearer or the site's headers.
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.keepingSiteHeaders(from: task.originalRequest))
     }
 
     /// Logout: the next account must never be answered from the last one's blocks.
@@ -102,26 +111,26 @@ final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
         return file
     }
 
-    private func serve(_ delivery: Delivery, file: File, range: String?, bearer: String) {
+    private func serve(_ delivery: Delivery, file: File, range: String?, auth: [String: String]) {
         let asked = Self.parse(range)
         // The first block needed also tells the file's size, which an open or suffix range needs.
         let opening = (asked?.first ?? 0) / Self.block
-        fetch(file, index: opening, bearer: bearer) { block in
+        fetch(file, index: opening, auth: auth) { block in
             guard block != nil, let total = file.total else { return self.fail(delivery, status: 502) }
             guard let (start, end) = Self.bounds(asked, total: total) else { return self.fail(delivery, status: 416) }
             var headers = ["Content-Type": file.type, "Accept-Ranges": "bytes", "Content-Length": String(end - start + 1), "X-Content-Type-Options": "nosniff"]
             if range != nil { headers["Content-Range"] = "bytes \(start)-\(end)/\(total)" }
             self.begin(delivery, status: range == nil ? 200 : 206, headers: headers)
-            self.stream(delivery, file: file, from: start, to: end, bearer: bearer)
+            self.stream(delivery, file: file, from: start, to: end, auth: auth)
         }
     }
 
     /// Sends the body a block at a time, so a request holds no more than the cache does,
     /// however large the file. The next block is asked for only once this one is handed over.
-    private func stream(_ delivery: Delivery, file: File, from position: Int, to end: Int, bearer: String) {
+    private func stream(_ delivery: Delivery, file: File, from position: Int, to end: Int, auth: [String: String]) {
         let index = position / Self.block
-        defer { readAhead(file, after: index, bearer: bearer) }
-        fetch(file, index: index, bearer: bearer) { block in
+        defer { readAhead(file, after: index, auth: auth) }
+        fetch(file, index: index, auth: auth) { block in
             let offset = position - index * Self.block
             // A block shorter than the file says would never reach the end.
             guard let block = block, block.count > offset else { return self.abort(delivery) }
@@ -129,12 +138,12 @@ final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
             let from = block.startIndex + offset
             let next = position + take
             self.send(delivery, block[from..<(from + take)], last: next > end) {
-                self.net.async { self.stream(delivery, file: file, from: next, to: end, bearer: bearer) }
+                self.net.async { self.stream(delivery, file: file, from: next, to: end, auth: auth) }
             }
         }
     }
 
-    private func fetch(_ file: File, index: Int, bearer: String, done: @escaping (Data?) -> Void) {
+    private func fetch(_ file: File, index: Int, auth: [String: String], done: @escaping (Data?) -> Void) {
         if let block = file.blocks[index] {
             touch(file, index)
             return done(block)
@@ -146,7 +155,7 @@ final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
         }
         file.waiting[index] = [done]
         var request = URLRequest(url: file.src)
-        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        auth.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         let from = index * Self.block
         request.setValue("bytes=\(from)-\(from + Self.block - 1)", forHTTPHeaderField: "Range")
         session.dataTask(with: request) { data, response, error in
@@ -184,11 +193,11 @@ final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
     }
 
     /// The next few blocks after the one the player reached, fetched before it asks.
-    private func readAhead(_ file: File, after index: Int, bearer: String) {
+    private func readAhead(_ file: File, after index: Int, auth: [String: String]) {
         guard let total = file.total else { return }
         for next in (index + 1)...(index + Self.ahead) where next * Self.block < total {
             if file.blocks[next] == nil, file.waiting[next] == nil {
-                fetch(file, index: next, bearer: bearer) { _ in }
+                fetch(file, index: next, auth: auth) { _ in }
             }
         }
     }
@@ -316,5 +325,21 @@ final class RavenMediaHandler: NSObject, WKURLSchemeHandler {
     private func inert(_ contentType: String) -> String {
         let type = contentType.lowercased()
         return type.hasPrefix("text/html") || type.hasPrefix("application/xhtml+xml") ? "text/plain" : contentType
+    }
+}
+
+extension URLRequest {
+    /// A redirect as it may go on: with every header while on the first request's origin, with Range
+    /// alone anywhere else. URLSession would carry the bearer and the site's own headers along.
+    func keepingSiteHeaders(from original: URLRequest?) -> URLRequest {
+        guard let url = url, let first = original?.url, Self.origin(of: url) != Self.origin(of: first) else { return self }
+        var bare = URLRequest(url: url)
+        bare.setValue(value(forHTTPHeaderField: "Range"), forHTTPHeaderField: "Range")
+        return bare
+    }
+
+    private static func origin(of url: URL) -> String {
+        let scheme = url.scheme?.lowercased() ?? ""
+        return "\(scheme)://\(url.host?.lowercased() ?? ""):\(url.port ?? (scheme == "https" ? 443 : 80))"
     }
 }

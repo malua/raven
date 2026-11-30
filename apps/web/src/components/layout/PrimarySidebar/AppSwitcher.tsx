@@ -1,4 +1,5 @@
 import { siteUrl } from "@lib/site"
+import { fileSrc } from "@hooks/useFileSrc"
 import _ from "@lib/translate"
 import { Avatar, AvatarFallback, AvatarImage } from "@components/ui/avatar"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@components/ui/dropdown-menu"
@@ -6,7 +7,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@components/ui/tooltip"
 import { useInstalledApps, type InstalledApp } from "@hooks/useInstalledApps"
 
 const RavenLogo = () => {
-    return <img src={siteUrl("/assets/raven/raven_logo.svg")} alt="Raven Logo" className="w-8 h-8" />
+    return <img src={fileSrc("/assets/raven/raven_logo.svg")} alt="Raven Logo" className="w-8 h-8" />
 }
 
 /** The Raven logo; pressing it lists the site's other apps. */

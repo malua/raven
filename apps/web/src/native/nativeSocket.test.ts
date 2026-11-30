@@ -17,7 +17,7 @@ const makePlugin = () => {
     return { plugin, fire: (name: string, payload = {}) => listeners.get(name)?.(payload) }
 }
 
-const target = { url: "https://a.com", namespace: "a.com", origin: "https://a.com" }
+const target = { url: "https://a.com", namespace: "a.com", origin: "https://a.com", headers: { "X-Gate": "1" } }
 
 const make = async () => {
     const { plugin, fire } = makePlugin()
@@ -27,7 +27,7 @@ const make = async () => {
 }
 
 describe("NativeSocket", () => {
-    it("connects with the site as origin and the bearer token", async () => {
+    it("connects with the site as origin, the bearer token and the site's own headers", async () => {
         const { plugin } = await make()
         expect(plugin.connect).toHaveBeenCalledWith({ ...target, token: "AT" })
     })

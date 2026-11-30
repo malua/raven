@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vitest"
 import { siteFetch } from "@lib/site"
-import { resolveNotificationTarget, syncToken, trayChannelId } from "./push"
+import { resolveNotificationTarget, syncToken, trayChannelId, unsubscribeSitePush } from "./push"
 
 vi.mock("@lib/site", () => ({ siteFetch: vi.fn(), siteKey: (k: string) => k, siteOrigin: () => "https://a.com" }))
-vi.mock("@capacitor/preferences", () => ({ Preferences: { set: async () => { }, remove: async () => { } } }))
+vi.mock("@capacitor/preferences", () => ({
+    Preferences: { get: async ({ key }: { key: string }) => ({ value: key.startsWith("pushToken.") ? "FCM" : null }), set: async () => { }, remove: async () => { } },
+}))
+const httpPost = vi.hoisted(() => vi.fn(async () => ({ status: 200, data: {} })))
+vi.mock("@capacitor/core", () => ({ CapacitorHttp: { post: httpPost } }))
 
 describe("resolveNotificationTarget", () => {
     const origin = "https://a.com"
@@ -55,5 +59,17 @@ describe("syncToken", () => {
         await expect(syncToken("t1")).rejects.toThrow()
         await expect(syncToken("t2")).resolves.toBeUndefined()
         expect(store.get("raven-native-fcm-token")).toBe("t2")
+    })
+})
+
+describe("unsubscribeSitePush", () => {
+    it("unsubscribes a removed site with the bearer it kept and the site's own headers, following no redirect with them", async () => {
+        const site = { url: "https://b.com", name: "B", sitename: "b.com", clientId: "C", ravenVersion: "3.2.0" }
+        await unsubscribeSitePush(site, "AT", { "X-Gate": "1" })
+        expect(httpPost).toHaveBeenCalledWith(expect.objectContaining({
+            url: "https://b.com/api/method/raven.api.notification.unsubscribe",
+            headers: { "X-Gate": "1", Authorization: "Bearer AT", "Content-Type": "application/json" },
+            disableRedirects: true,
+        }))
     })
 })

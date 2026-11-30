@@ -152,6 +152,8 @@ export type NativeProvider = {
   url: string
   siteName: string
   getToken: () => string
+  /** The site's own request headers, beside the app's (native/siteHeaders/store.ts). */
+  headers: Record<string, string>
   onRequestError: (e: { httpStatus?: number }) => void
   /** The native socket bridge; the sdk's own socket cannot pass Frappe's origin check from a WebView. */
   socket: FrappeConfig["socket"]
@@ -197,7 +199,7 @@ function App({ native }: { native?: NativeProvider }) {
         <FrappeProvider
           url={native?.url ?? (import.meta.env.VITE_FRAPPE_PATH ?? '')}
           tokenParams={native ? { useToken: true, type: "Bearer", token: native.getToken } : undefined}
-          customHeaders={native ? APP_HEADERS : undefined}
+          customHeaders={native ? { ...native.headers, ...APP_HEADERS } : undefined}
           socketPort={getSocketPort()}
           swrConfig={{
             // NO global errorRetryCount: SWR's default retry is UNLIMITED

@@ -26,6 +26,8 @@ public class RavenSocketPlugin extends Plugin {
     private IO.Options options;
     private String origin = "";
     private String siteName = "";
+    // The site's own request headers (apps/web/src/native/siteHeaders/store.ts), sent beside the app's.
+    private Map<String, String> siteHeaders = new HashMap<>();
     private String connectedTarget = "";
     private boolean hasConnected = false;
 
@@ -37,6 +39,7 @@ public class RavenSocketPlugin extends Plugin {
             return;
         }
         String target = url + "/" + call.getString("namespace", "") + "@" + call.getString("origin", "");
+        siteHeaders = SiteRequest.headers(call.getObject("headers"));
         // Same target: a live socket only re-sends the connect event (a page loaded after it came up
         // needs that to flush its emits); a dead one restarts now instead of waiting out the backoff.
         if (socket != null && target.equals(connectedTarget)) {
@@ -104,6 +107,8 @@ public class RavenSocketPlugin extends Plugin {
 
     private Map<String, List<String>> headers(String token) {
         Map<String, List<String>> headers = new HashMap<>();
+        // First, so the app's own three win over a site header of the same name.
+        for (Map.Entry<String, String> header : siteHeaders.entrySet()) headers.put(header.getKey(), Collections.singletonList(header.getValue()));
         headers.put("Origin", Collections.singletonList(origin));
         headers.put("Authorization", Collections.singletonList("Bearer " + token));
         // What nginx sets in production: the site behind a host that is not the site name.
