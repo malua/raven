@@ -15,10 +15,12 @@ public class RavenMediaPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func setSession(_ call: CAPPluginCall) {
         let origin = call.getString("origin") ?? "", token = call.getString("token") ?? ""
+        let headers = (call.getObject("headers") ?? [:]).compactMapValues { $0 as? String }
         // The handler's state is main-thread only.
         DispatchQueue.main.async {
             RavenMediaHandler.shared.origin = origin
             RavenMediaHandler.shared.token = token
+            RavenMediaHandler.shared.headers = headers
             call.resolve()
         }
     }

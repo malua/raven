@@ -1,4 +1,4 @@
-import { isPrivateFile, siteOrigin, siteToken, siteUrl } from "@lib/site"
+import { isOnSite, isPrivateFile, siteHeaders, siteToken, siteUrl } from "@lib/site"
 import { mediaFolder, safeFileName } from "./mediaUrl"
 import { nativePlugin } from "./platform"
 
@@ -24,6 +24,15 @@ export const downloadName = (path: string, fileName?: string) => {
     return `${DIR}/${folder}/${(fileName && safeFileName(fileName)) || file}`
 }
 
+/** What a download of a site file sends: the site's own headers with every file on the site, the bearer
+ * only with private files and the caller's own API downloads. A file URL in a message is someone else's,
+ * and may point at an API method. */
+export const downloadHeaders = (path: string, api?: ApiDownload): Record<string, string> => {
+    const onSite = isOnSite(siteUrl(path))
+    const token = onSite && (isPrivateFile(path) || api) ? siteToken() : undefined
+    return { ...(onSite ? siteHeaders() : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+}
+
 const inflight = new Map<string, Promise<string>>()
 
 /** Downloads a site file into the cache directory; resolves to its file URI, rejects "cancelled" on cancel. */
@@ -43,14 +52,11 @@ const fetchToCache = async (path: string, id: string, onProgress?: (fraction: nu
     const cached = await Filesystem.stat(file).catch(() => null)
     if (cached) return cached.uri
     const { plugin } = await downloader()
-    // Only private files and the caller's own API downloads get the token, and only on the site:
-    // a file URL in a message is someone else's, and may point at an API method.
-    const token = isPrivateFile(path) || (api && path.startsWith(`${siteOrigin()}/`)) ? siteToken() : undefined
     const progress = onProgress && await plugin.addListener("progress", (e) => {
         if (e.id === id && e.total > 0) onProgress(e.bytes / e.total)
     })
     try {
-        const { path: saved } = await plugin.download({ id, url: siteUrl(path), name: file.path.slice(DIR.length + 1), headers: token ? { Authorization: `Bearer ${token}` } : {} })
+        const { path: saved } = await plugin.download({ id, url: siteUrl(path), name: file.path.slice(DIR.length + 1), headers: downloadHeaders(path, api) })
         return `file://${saved}`
     } finally {
         progress?.remove().catch(() => { })

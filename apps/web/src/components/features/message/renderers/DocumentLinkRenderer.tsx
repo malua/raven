@@ -1,4 +1,5 @@
-import { siteOrigin, siteUrl } from "@lib/site"
+import { siteOrigin } from "@lib/site"
+import { fileSrc } from "@hooks/useFileSrc"
 import { Fragment, useContext, useMemo, useState } from "react"
 import parse from "html-react-parser"
 import dayjs from "dayjs"
@@ -369,7 +370,7 @@ const DocumentCard = ({
                 {preview.preview_image && (
                     // Explicit square box so the image can't shift the card as it loads.
                     <img
-                        src={siteUrl(preview.preview_image)}
+                        src={fileSrc(preview.preview_image)}
                         alt=""
                         loading="lazy"
                         className="size-10 shrink-0 rounded-md bg-surface-gray-3 object-cover"
@@ -505,7 +506,7 @@ export const DocumentPreviewSummary = ({ doctype, docname }: { doctype: string; 
             <div className="flex items-start gap-2.5">
                 {preview.preview_image && (
                     <img
-                        src={siteUrl(preview.preview_image)}
+                        src={fileSrc(preview.preview_image)}
                         alt=""
                         loading="lazy"
                         className="size-10 shrink-0 rounded-md bg-surface-gray-3 object-cover"

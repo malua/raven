@@ -14,14 +14,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
-/** Serves <app origin>/_raven_media_/<folder>/<file>?src=<site url>: the bearer goes only to the session's origin. */
+/** Serves <app origin>/_raven_media_/<folder>/<file>?src=<site url>: the bearer and the site's headers go only to the session's origin. */
 final class RavenMediaHandler {
     static final String PATH = "/_raven_media_/";
     static volatile String origin = "";
     static volatile String token = "";
+    static volatile Map<String, String> headers = Collections.emptyMap();
     private static volatile String mediaRoot;
 
     static WebResourceResponse handle(Context context, WebResourceRequest request) {
@@ -72,13 +74,14 @@ final class RavenMediaHandler {
     // Streams from the site; a full (non-Range) 200 is teed into a part file and renamed when complete.
     private static WebResourceResponse fromSite(String src, File target, String range) {
         try {
-            HttpURLConnection connection = (HttpURLConnection) new URL(src).openConnection();
-            connection.setConnectTimeout(15_000);
-            connection.setReadTimeout(30_000);
-            connection.setRequestProperty("Authorization", "Bearer " + token);
-            if (range != null) connection.setRequestProperty("Range", range);
+            Map<String, String> auth = new HashMap<>(headers);
+            auth.put("Authorization", "Bearer " + token);
+            Map<String, String> always = range == null ? Collections.emptyMap() : Collections.singletonMap("Range", range);
+            // A redirect off the site goes on without the bearer and the site's headers (SiteRequest).
+            HttpURLConnection connection = SiteRequest.open(new URL(src), auth, always, 15_000, 30_000, opened -> { });
             int status = connection.getResponseCode();
-            if (status >= 400) { connection.disconnect(); return reject(status, "site answered " + status); }
+            // A redirect still pending here is one not followed: too many, or a step down from https.
+            if (status >= 300) { connection.disconnect(); return reject(status >= 400 ? status : 502, "site answered " + status); }
             Map<String, String> headers = baseHeaders();
             for (String name : new String[]{"Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control"}) {
                 String value = connection.getHeaderField(name);

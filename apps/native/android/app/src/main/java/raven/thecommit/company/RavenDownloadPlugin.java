@@ -7,10 +7,11 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.util.Iterator;
+import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -37,16 +38,14 @@ public class RavenDownloadPlugin extends Plugin {
         File part = new File(target.getPath() + ".part");
         new Thread(() -> {
             HttpURLConnection connection = null;
+            int[] hops = { 0 };
             try {
-                connection = (HttpURLConnection) url.openConnection();
-                connection.setConnectTimeout(15_000);
-                connection.setReadTimeout(30_000);
-                connections.put(id, connection);
-                JSObject headers = call.getObject("headers", new JSObject());
-                for (Iterator<String> keys = headers.keys(); keys.hasNext(); ) {
-                    String key = keys.next();
-                    connection.setRequestProperty(key, headers.getString(key));
-                }
+                // The page's headers (the bearer, the site's own) never follow a redirect off the site (SiteRequest).
+                connection = SiteRequest.open(url, SiteRequest.headers(call.getObject("headers")), Collections.emptyMap(), 15_000, 30_000, opened -> {
+                    if (hops[0]++ == 0) connections.put(id, opened);
+                    // Cancelled between two hops: the next one never starts.
+                    else if (connections.replace(id, opened) == null) throw new IOException("cancelled");
+                });
                 if (connection.getResponseCode() != 200) throw new Exception("HTTP " + connection.getResponseCode());
                 long total = connection.getContentLengthLong(), done = 0, reportedAt = 0;
                 target.getParentFile().mkdirs();

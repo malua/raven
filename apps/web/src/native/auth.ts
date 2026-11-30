@@ -1,5 +1,7 @@
 import { codeChallengeS256, randomString } from "./pkce"
+import { withSecure } from "./platform"
 import { ravenShell } from "./shell"
+import { hasSiteHeaders, siteHeaderStore, type SiteHeaders } from "./siteHeaders/store"
 
 export const REDIRECT_SCHEME = "raven.thecommit.company"
 // Host segment is required: Foundation parses "scheme:?code=…" with a nil query.
@@ -37,9 +39,6 @@ export const parseCallback = (url: string): Callback | null => {
 }
 
 const key = (site: string) => `raven.tokens.${site}`
-// The plugin proxy must never be a promise's value: resolving it calls its `then`.
-const withSecure = <T,>(fn: (p: typeof import("capacitor-secure-storage-plugin").SecureStoragePlugin) => Promise<T>): Promise<T> =>
-    import("capacitor-secure-storage-plugin").then(({ SecureStoragePlugin }) => fn(SecureStoragePlugin))
 
 export const tokenStore = {
     async get(site: string): Promise<StoredTokens | null> {
@@ -65,7 +64,7 @@ type TokenResponse = { access_token?: string; refresh_token?: string; expires_in
 export type AuthDeps = {
     /** The redirect the site came back with, or null when the user closed the page. */
     authorize: (url: string) => Promise<string | null>
-    post: (url: string, form: Record<string, string>) => Promise<{ status: number; data: unknown }>
+    post: (url: string, form: Record<string, string>, headers: SiteHeaders) => Promise<{ status: number; data: unknown }>
     store: typeof tokenStore
     pkce: { verifier: () => string; challenge: (v: string) => Promise<string>; state: () => string }
     now: () => number
@@ -78,10 +77,11 @@ export const defaultDeps: AuthDeps = {
         return callback ?? null
     },
     // Native request: token posts need no CORS and carry no cookies. Boot waits on a refresh before
-    // anything renders, so it is bounded: the plugin's own default is ten minutes.
-    post: async (url, form) => {
+    // anything renders, so it is bounded: the plugin's own default is ten minutes. The site's headers
+    // never follow a redirect: it could lead anywhere, and these endpoints have none of their own.
+    post: async (url, form, headers) => {
         const { CapacitorHttp } = await import("@capacitor/core")
-        const res = await CapacitorHttp.post({ url, headers: { "Content-Type": "application/x-www-form-urlencoded" }, data: form, connectTimeout: 8000, readTimeout: 8000 })
+        const res = await CapacitorHttp.post({ url, headers: { ...headers, "Content-Type": "application/x-www-form-urlencoded" }, data: form, connectTimeout: 8000, readTimeout: 8000, disableRedirects: hasSiteHeaders(headers) })
         return { status: res.status, data: res.data }
     },
     store: tokenStore,
@@ -93,11 +93,18 @@ export const defaultDeps: AuthDeps = {
 export const rejectedExchange = (reason: string) => Object.assign(new Error(reason), { rejected: true as const })
 export const isRejectedExchange = (e: unknown): boolean => !!(e as { rejected?: boolean } | null)?.rejected
 
-const exchange = async (site: string, form: Record<string, string>, prev: StoredTokens | null, deps: AuthDeps): Promise<StoredTokens> => {
-    const res = await deps.post(`${site}${TOKEN_ENDPOINT}`, form)
+/** Frappe's own answer, a token or an OAuth error, as opposed to a page or refusal from something in front of it. */
+const isOAuthAnswer = (data: unknown): data is TokenResponse =>
+    !!data && typeof data === "object" && ("access_token" in data || "error" in data)
+
+const exchange = async (site: string, form: Record<string, string>, prev: StoredTokens | null, headers: SiteHeaders, deps: AuthDeps): Promise<StoredTokens> => {
+    const res = await deps.post(`${site}${TOKEN_ENDPOINT}`, form, headers)
     const data = res.data as TokenResponse | null
     // A 5xx is the site being down or in maintenance, not a verdict on the tokens.
     if (res.status >= 500) throw new Error(`Token endpoint answered ${res.status}`)
+    // Behind a gateway, an answer that is not the site's is the gateway turning the request away (headers
+    // rotated, a login redirect): no verdict on the tokens either, which a new sign-in could not fix.
+    if (hasSiteHeaders(headers) && !isOAuthAnswer(data)) throw new Error(`The gateway in front of the site turned the request away (${res.status})`)
     if (res.status < 200 || res.status >= 300 || !data?.access_token) throw rejectedExchange(data?.error || "Token exchange failed")
     return {
         accessToken: data.access_token,
@@ -121,7 +128,8 @@ const readCallback = (url: string | null, state: string): Callback => {
     return callback
 }
 
-export const signIn = async (site: string, clientId: string, deps: AuthDeps = defaultDeps): Promise<StoredTokens> => {
+/** `headers`: the site's own (siteHeaders/store.ts). The system browser never gets them: it passes the gateway itself. */
+export const signIn = async (site: string, clientId: string, headers: SiteHeaders = {}, deps: AuthDeps = defaultDeps): Promise<StoredTokens> => {
     const verifier = deps.pkce.verifier()
     const state = deps.pkce.state()
     const challenge = await deps.pkce.challenge(verifier)
@@ -132,30 +140,30 @@ export const signIn = async (site: string, clientId: string, deps: AuthDeps = de
         client_id: clientId,
         redirect_uri: REDIRECT_URL,
         code_verifier: verifier,
-    }, null, deps)
+    }, null, headers, deps)
     await deps.store.set(site, tokens)
     return tokens
 }
 
 /** Throws on failure and leaves the stored tokens as they were. */
-export const refreshTokens = async (site: string, clientId: string, deps: AuthDeps = defaultDeps): Promise<StoredTokens> => {
+export const refreshTokens = async (site: string, clientId: string, headers: SiteHeaders = {}, deps: AuthDeps = defaultDeps): Promise<StoredTokens> => {
     const prev = await deps.store.get(site)
     // No retry can succeed without one, so this counts as the site's refusal: sign in again.
     if (!prev?.refreshToken) throw rejectedExchange("No refresh token")
-    const tokens = await exchange(site, { grant_type: "refresh_token", refresh_token: prev.refreshToken, client_id: clientId }, prev, deps)
+    const tokens = await exchange(site, { grant_type: "refresh_token", refresh_token: prev.refreshToken, client_id: clientId }, prev, headers, deps)
     await deps.store.set(site, tokens)
     return tokens
 }
 
 /** Best effort, both at once: the site may not answer, and the tokens are forgotten locally already. */
-export const revokeTokens = async (site: string, tokens: StoredTokens, deps: AuthDeps = defaultDeps) => {
+export const revokeTokens = async (site: string, tokens: StoredTokens, headers: SiteHeaders = {}, deps: AuthDeps = defaultDeps) => {
     const revoke = (token: string, hint: string) =>
-        deps.post(`${site}/api/method/frappe.integrations.oauth2.revoke_token`, { token, token_type_hint: hint }).catch(() => { })
+        deps.post(`${site}/api/method/frappe.integrations.oauth2.revoke_token`, { token, token_type_hint: hint }, headers).catch(() => { })
     await Promise.all([tokens.refreshToken && revoke(tokens.refreshToken, "refresh_token"), revoke(tokens.accessToken, "access_token")])
 }
 
 export const signOut = async (site: string, deps: AuthDeps = defaultDeps) => {
     const tokens = await deps.store.get(site)
     await deps.store.remove(site)
-    if (tokens) await revokeTokens(site, tokens, deps)
+    if (tokens) await revokeTokens(site, tokens, await siteHeaderStore.get(site), deps)
 }

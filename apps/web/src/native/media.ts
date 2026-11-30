@@ -1,19 +1,19 @@
-import { siteOrigin } from "@lib/site"
+import { siteHeaders, siteOrigin } from "@lib/site"
 import { nativePlatform, nativePlugin } from "./platform"
 
 // Contract of the RavenMedia plugin (apps/native/{android,ios}); the URL shape lives in mediaUrl.ts.
 type RavenMediaPlugin = {
-    setSession(options: { origin: string; token: string }): Promise<void>
+    setSession(options: { origin: string; token: string; headers: Record<string, string> }): Promise<void>
     trim(options: { budgetBytes: number }): Promise<void>
     /** iOS only: the handler keeps recent blocks in memory; Android reads from disk alone. */
     clear(): Promise<void>
 }
 const media = nativePlugin<RavenMediaPlugin>("RavenMedia")
 
-/** The handler only ever attaches the bearer to this origin. Called at boot and after every refresh. */
+/** The handler only ever attaches the bearer and the site's headers to this origin. Called at boot and after every refresh. */
 export const setMediaSession = async (token: string) => {
     const { plugin } = await media()
-    await plugin.setSession({ origin: siteOrigin(), token }).catch(() => { })
+    await plugin.setSession({ origin: siteOrigin(), token, headers: siteHeaders() }).catch(() => { })
 }
 
 /** Logout: the next account must not be served the last one's blocks from memory. */

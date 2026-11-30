@@ -3,15 +3,22 @@ import { atomWithStorage, createJSONStorage } from "jotai/utils"
 type SyncStorage<T> = NonNullable<Parameters<typeof atomWithStorage<T>>[2]>
 
 // Set once by the native entry before the first render; the browser never sets it.
-let active: { origin: string; getToken: () => string } | null = null
+let active: { origin: string; getToken: () => string; headers: Record<string, string> } | null = null
 
-export const setActiveSite = (origin: string, getToken: () => string) => { active = { origin, getToken } }
+/** `headers`: the site's own request headers (native/siteHeaders/store.ts), sent with the bearer. */
+export const setActiveSite = (origin: string, getToken: () => string, headers: Record<string, string> = {}) => { active = { origin, getToken, headers } }
 export const _resetActiveSite = () => { active = null }
 
 export const siteOrigin = (): string => active?.origin ?? window.location.origin
 
 /** The bearer for native requests made outside fetch (plugins); undefined in the browser. */
 export const siteToken = (): string | undefined => active?.getToken()
+
+/** The site's own request headers, for requests to its origin made outside fetch; none in the browser. */
+export const siteHeaders = (): Record<string, string> => active?.headers ?? {}
+
+/** True for an absolute URL on the active site; never in the browser. */
+export const isOnSite = (url: string): boolean => !!active && url.startsWith(`${active.origin}/`)
 
 const isAbsolute = (path: string) => /^(https?:|blob:|data:)/i.test(path)
 
@@ -49,10 +56,22 @@ export const APP_HEADERS = { "X-Raven-App": "1" } as const
 export const siteFetch = (path: string, init: RequestInit = {}): Promise<Response> => {
     const headers = { ...(init.headers as Record<string, string> | undefined) }
     const url = siteUrl(path)
-    // The bearer is for the site alone: an absolute url elsewhere goes without it.
-    if (active && url.startsWith(`${active.origin}/`)) Object.assign(headers, APP_HEADERS, { Authorization: `Bearer ${active.getToken()}` })
+    // The bearer and the site's headers are for the site alone: an absolute url elsewhere goes without them.
+    // The app's own headers come last, so a site header never stands in for them.
+    if (active && isOnSite(url)) Object.assign(headers, active.headers, APP_HEADERS, { Authorization: `Bearer ${active.getToken()}` })
     return fetch(url, active ? { ...init, headers } : { ...init, credentials: "include", headers })
 }
 
+/** The path the site will serve for a site-relative or site-absolute URL, dot segments resolved
+ * ("/files/../api/x" is "/api/x"); null for a URL on another origin. */
+export const sitePathname = (path: string): string | null => {
+    try {
+        const url = new URL(path, `${siteOrigin()}/`)
+        return url.origin === siteOrigin() ? url.pathname : null
+    } catch {
+        return null
+    }
+}
+
 /** A site-relative or site-absolute path under /private/files/, which needs the token. */
-export const isPrivateFile = (path: string): boolean => path.replace(siteOrigin(), "").startsWith("/private/files/")
+export const isPrivateFile = (path: string): boolean => sitePathname(path)?.startsWith("/private/files/") ?? false

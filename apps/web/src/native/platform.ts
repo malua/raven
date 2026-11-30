@@ -23,6 +23,11 @@ type Prefs = typeof import("@capacitor/preferences").Preferences
 export const withPrefs = <T,>(fn: (p: Prefs) => Promise<T>): Promise<T> =>
     import("@capacitor/preferences").then(({ Preferences }) => fn(Preferences))
 
+type Secure = typeof import("capacitor-secure-storage-plugin").SecureStoragePlugin
+/** The keychain (iOS) or keystore-backed storage (Android), for secrets. */
+export const withSecure = <T,>(fn: (p: Secure) => Promise<T>): Promise<T> =>
+    import("capacitor-secure-storage-plugin").then(({ SecureStoragePlugin }) => fn(SecureStoragePlugin))
+
 type Handle = { remove: () => Promise<void> }
 // Registers a plugin listener and returns its disposer. Disposing before the
 // registration resolves still removes the listener.

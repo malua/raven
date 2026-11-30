@@ -19,6 +19,8 @@ public class RavenSocketPlugin: CAPPlugin, CAPBridgedPlugin {
     private var socket: SocketIOClient?
     private var origin = ""
     private var siteName = ""
+    // The site's own request headers (apps/web/src/native/siteHeaders/store.ts), sent beside the app's.
+    private var siteHeaders: [String: String] = [:]
     private var hasConnected = false
     private var connectedTarget = ""
 
@@ -28,6 +30,7 @@ public class RavenSocketPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let target = urlString + "/" + (call.getString("namespace") ?? "") + "@" + (call.getString("origin") ?? "")
+        siteHeaders = (call.getObject("headers") ?? [:]).compactMapValues { $0 as? String }
         // Same target: a live socket only re-sends the connect event (a page loaded after it came up
         // needs that to flush its emits); a dead one restarts now instead of waiting out the backoff.
         if let socket = socket, target == connectedTarget {
@@ -89,7 +92,9 @@ public class RavenSocketPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func headers(_ token: String) -> [String: String] {
         // X-Frappe-Site-Name is what nginx sets in production: the site behind a host that is not the site name.
-        ["Origin": origin, "Authorization": "Bearer \(token)", "X-Frappe-Site-Name": siteName]
+        let app = ["Origin": origin, "Authorization": "Bearer \(token)", "X-Frappe-Site-Name": siteName]
+        // The app's own three win over a site header of the same name.
+        return siteHeaders.merging(app) { _, own in own }
     }
 
     private func close() {
