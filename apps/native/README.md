@@ -85,6 +85,47 @@ Gates for the page: `cd apps/web && yarn tsc -b && yarn vitest run src/native`.
   simulator (ATS exception in `Info.plist`); the site's `developer_mode` allows the
   `http://localhost` origin.
 
+## Sites behind an access gateway
+
+- A site behind a gateway that wants headers of its own on every request (a Cloudflare Access
+  service token: `CF-Access-Client-Id`, `CF-Access-Client-Secret`) is added with them: "Request
+  headers" beside the address, one `Name: value` per line, entered before the first probe. A saved
+  site's headers are edited from its row's swipe actions (the key), or from the "Couldn't open site"
+  dialog; saving probes with them first (`siteHeaders/`).
+- They are kept per site in the keychain (`raven.headers.<origin>`), never in Preferences, and never
+  logged; a stored value is checked again on every read. `wipeSiteData` removes them; a sign-out
+  keeps them. Headers the app, the sdk or the HTTP stack set (`Authorization`, `Accept`, `Range`,
+  `X-Raven-App`, ...), and the ones a WebView refuses to send, cannot be set this way, and the
+  app's own always win.
+- They go to the site's origin only, the bearer's rule: the sdk (`customHeaders`), `siteFetch`,
+  every native request (probe, token exchange, refresh, revoke, push unsubscribe, boot status), the
+  socket handshake, downloads and the media proxy. Never along a redirect off the site: the native
+  requests that carry them do not follow redirects (such a site is added under the address that
+  answers, not the one it redirects to), and downloads and the media proxy follow one with `Range`
+  alone. The sign-in page never gets them: the system browser (iOS) and the sign-in web view
+  (Android) pass the gateway with its own login.
+- An answer that is not the site's (the gateway's refusal or login page, after a token rotation)
+  is no verdict on the session: the probe reads "the gateway did not let the app through", and a
+  refresh counts as the site being unreachable, so the tokens stay and the headers can be fixed.
+- A WebView never puts them on a CORS preflight, so the gateway must answer the preflight itself,
+  or let it through to the site, whose CORS hook answers it. With headers set, adding or saving
+  sends one request the app's way (`/api/method/ping` from the WebView, with credentials and the
+  headers the app's requests ask for), and a refused preflight reads as "the gateway blocks the
+  app's requests". On Cloudflare Access: a Service Auth policy for the token, and CORS settings on
+  the application that allow the origins `capacitor://localhost` and `https://localhost`,
+  credentials, the methods GET, POST, PUT and DELETE, and the headers `authorization`,
+  `content-type`, `x-raven-app` and every header set in the app. "Bypass options requests to
+  origin" works too.
+- An `<img>`, `<video>` or `<audio>` cannot send headers: on a site that has them, `/assets` load
+  through the media proxy too, beside the file routes that always do (`useFileSrc`). No other path:
+  the proxy sends the viewer's bearer, and an image in a message must never reach an API method
+  with it. The favicon on a picker row and the sender's face on a notification (the iOS
+  notification service, Android's `AvatarCache`) load without the headers and are left out behind
+  a gateway.
+- Frappe's realtime server checks a socket by calling the site back at the socket's `Origin`, or
+  at `webserver_host` when set, with the bearer or `sid` alone. Behind a gateway that call must not
+  go through the gateway; browsers need the same.
+
 ## Version policy
 
 A site must run Raven 3.1.0 or newer (`MIN_SITE_VERSION`): the app's server side, `raven.api.native.boot`

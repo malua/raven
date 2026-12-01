@@ -1,16 +1,9 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { REDIRECT_URL, buildAuthorizeUrl, isRejectedExchange, parseCallback, refreshTokens, signIn, signOut, tokenStore, type AuthDeps, type StoredTokens } from "./auth"
+import { secure } from "./testing/secureStorage"
 
-const { secure } = vi.hoisted(() => ({ secure: new Map<string, string>() }))
-vi.mock("capacitor-secure-storage-plugin", () => ({
-    SecureStoragePlugin: {
-        get: async ({ key }: { key: string }) => { if (!secure.has(key)) throw new Error("Item not found"); return { value: secure.get(key)! } },
-        set: async ({ key, value }: { key: string; value: string }) => { secure.set(key, value); return { value: true } },
-        remove: async ({ key }: { key: string }) => ({ value: secure.delete(key) }),
-        // Like the native proxy: any unknown property is a plugin method, `then` included.
-        then: () => { throw new Error("SecureStoragePlugin.then() is not implemented") },
-    },
-}))
+vi.mock("capacitor-secure-storage-plugin", () => import("./testing/secureStorage"))
+afterEach(() => secure.clear())
 
 describe("tokenStore", () => {
     it("round-trips tokens per site in secure storage and reads null when missing", async () => {
@@ -76,30 +69,38 @@ const makeDeps = (overrides: Partial<AuthDeps> = {}) => {
 describe("signIn", () => {
     it("opens the site's page, exchanges the code with the verifier, stores tokens with expiry", async () => {
         const { deps, stored } = makeDeps()
-        const tokens = await signIn("https://a.com", "C", deps)
+        const tokens = await signIn("https://a.com", "C", {}, deps)
         expect(deps.authorize).toHaveBeenCalledWith(expect.stringContaining("https://a.com/api/method/frappe.integrations.oauth2.authorize?"))
         expect(deps.post).toHaveBeenCalledWith("https://a.com/api/method/frappe.integrations.oauth2.get_token", {
             grant_type: "authorization_code", code: "CODE", client_id: "C", redirect_uri: REDIRECT_URL, code_verifier: "VERIFIER",
-        })
+        }, {})
         expect(tokens).toEqual({ accessToken: "AT", refreshToken: "RT", expiresAt: 1_000_000 + 3600 * 1000 })
         expect(stored.get("https://a.com")).toEqual(tokens)
     })
+    it("sends the site's own headers with the token exchange, never in the browser's address", async () => {
+        const { deps } = makeDeps()
+        const headers = { "CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret" }
+        await signIn("https://a.com", "C", headers, deps)
+        const [url, , sent] = vi.mocked(deps.post).mock.calls[0]
+        expect([url, sent]).toEqual(["https://a.com/api/method/frappe.integrations.oauth2.get_token", headers])
+        expect(vi.mocked(deps.authorize).mock.calls[0][0]).not.toMatch(/CF-Access|secret/i)
+    })
     it("rejects a callback that answers another request", async () => {
         const { deps } = makeDeps({ authorize: vi.fn(async () => `${REDIRECT_URL}?code=CODE&state=OTHER`) })
-        await expect(signIn("https://a.com", "C", deps)).rejects.toThrow("different request")
+        await expect(signIn("https://a.com", "C", {}, deps)).rejects.toThrow("different request")
         expect(deps.post).not.toHaveBeenCalled()
     })
     it("rejects when the user denies", async () => {
         const { deps } = makeDeps({ authorize: vi.fn(async () => `${REDIRECT_URL}?error=access_denied`) })
-        await expect(signIn("https://a.com", "C", deps)).rejects.toThrow("access_denied")
+        await expect(signIn("https://a.com", "C", {}, deps)).rejects.toThrow("access_denied")
     })
     it("rejects as cancelled when the page closes without a redirect", async () => {
         const { deps } = makeDeps({ authorize: vi.fn(async () => null) })
-        await expect(signIn("https://a.com", "C", deps)).rejects.toThrow("cancelled")
+        await expect(signIn("https://a.com", "C", {}, deps)).rejects.toThrow("cancelled")
     })
     it("rejects when the token exchange fails and stores nothing", async () => {
         const { deps, stored } = makeDeps({ post: vi.fn(async () => ({ status: 401, data: { error: "invalid_grant" } })) })
-        await expect(signIn("https://a.com", "C", deps)).rejects.toThrow("invalid_grant")
+        await expect(signIn("https://a.com", "C", {}, deps)).rejects.toThrow("invalid_grant")
         expect(stored.size).toBe(0)
     })
 })
@@ -108,24 +109,42 @@ describe("refreshTokens", () => {
     it("marks a refusal as rejected, and a server failure as not", async () => {
         const refused = makeDeps({ post: vi.fn(async () => ({ status: 400, data: { error: "invalid_grant" } })) })
         refused.stored.set("https://a.com", { accessToken: "AT", refreshToken: "RT", expiresAt: 0 })
-        await expect(refreshTokens("https://a.com", "C", refused.deps)).rejects.toSatisfy((e) => isRejectedExchange(e))
+        await expect(refreshTokens("https://a.com", "C", {}, refused.deps)).rejects.toSatisfy((e) => isRejectedExchange(e))
         const down = makeDeps({ post: vi.fn(async () => ({ status: 503, data: null })) })
         down.stored.set("https://a.com", { accessToken: "AT", refreshToken: "RT", expiresAt: 0 })
-        await expect(refreshTokens("https://a.com", "C", down.deps)).rejects.toSatisfy((e) => !isRejectedExchange(e))
+        await expect(refreshTokens("https://a.com", "C", {}, down.deps)).rejects.toSatisfy((e) => !isRejectedExchange(e))
+    })
+    it("behind a gateway, takes an answer that is not the site's as no verdict on the tokens", async () => {
+        const gate = { "X-Gate": "1" }
+        for (const answer of [{ status: 403, data: "Forbidden" }, { status: 302, data: "" }, { status: 200, data: "<html>login</html>" }]) {
+            const { deps, stored } = makeDeps({ post: vi.fn(async () => answer) })
+            const old = { accessToken: "AT", refreshToken: "RT", expiresAt: 0 }
+            stored.set("https://a.com", old)
+            await expect(refreshTokens("https://a.com", "C", gate, deps)).rejects.toSatisfy((e) => !isRejectedExchange(e))
+            expect(stored.get("https://a.com")).toEqual(old)
+        }
+    })
+    it("behind a gateway, still takes the site's own refusal as one, and without headers any refusal as before", async () => {
+        const refused = makeDeps({ post: vi.fn(async () => ({ status: 400, data: { error: "invalid_grant" } })) })
+        refused.stored.set("https://a.com", { accessToken: "AT", refreshToken: "RT", expiresAt: 0 })
+        await expect(refreshTokens("https://a.com", "C", { "X-Gate": "1" }, refused.deps)).rejects.toSatisfy((e) => isRejectedExchange(e))
+        const plain = makeDeps({ post: vi.fn(async () => ({ status: 403, data: "Forbidden" })) })
+        plain.stored.set("https://a.com", { accessToken: "AT", refreshToken: "RT", expiresAt: 0 })
+        await expect(refreshTokens("https://a.com", "C", {}, plain.deps)).rejects.toSatisfy((e) => isRejectedExchange(e))
     })
     it("is rejected without a refresh token: no retry can succeed, only a new sign-in", async () => {
         const { deps, stored } = makeDeps()
         stored.set("https://a.com", { accessToken: "AT", expiresAt: 0 })
-        await expect(refreshTokens("https://a.com", "C", deps)).rejects.toSatisfy((e) => isRejectedExchange(e))
+        await expect(refreshTokens("https://a.com", "C", {}, deps)).rejects.toSatisfy((e) => isRejectedExchange(e))
         expect(deps.post).not.toHaveBeenCalled()
     })
     it("posts the refresh token and stores the new pair, keeping the old refresh token when none is returned", async () => {
         const { deps, stored } = makeDeps({ post: vi.fn(async () => ({ status: 200, data: { access_token: "AT2", expires_in: 60 } })) })
         stored.set("https://a.com", { accessToken: "AT", refreshToken: "RT", expiresAt: 0 })
-        const tokens = await refreshTokens("https://a.com", "C", deps)
+        const tokens = await refreshTokens("https://a.com", "C", {}, deps)
         expect(deps.post).toHaveBeenCalledWith("https://a.com/api/method/frappe.integrations.oauth2.get_token", {
             grant_type: "refresh_token", refresh_token: "RT", client_id: "C",
-        })
+        }, {})
         expect(tokens).toEqual({ accessToken: "AT2", refreshToken: "RT", expiresAt: 1_000_000 + 60_000 })
         expect(stored.get("https://a.com")).toEqual(tokens)
     })
@@ -133,13 +152,13 @@ describe("refreshTokens", () => {
         const { deps, stored } = makeDeps({ post: vi.fn(async () => ({ status: 400, data: { error: "invalid_grant" } })) })
         const old = { accessToken: "AT", refreshToken: "RT", expiresAt: 0 }
         stored.set("https://a.com", old)
-        await expect(refreshTokens("https://a.com", "C", deps)).rejects.toThrow("invalid_grant")
+        await expect(refreshTokens("https://a.com", "C", {}, deps)).rejects.toThrow("invalid_grant")
         expect(stored.get("https://a.com")).toEqual(old)
     })
     it("throws without a refresh token", async () => {
         const { deps, stored } = makeDeps()
         stored.set("https://a.com", { accessToken: "AT", expiresAt: 0 })
-        await expect(refreshTokens("https://a.com", "C", deps)).rejects.toThrow()
+        await expect(refreshTokens("https://a.com", "C", {}, deps)).rejects.toThrow()
         expect(deps.post).not.toHaveBeenCalled()
     })
 })
@@ -155,6 +174,13 @@ describe("signOut", () => {
             { token: "RT", token_type_hint: "refresh_token" },
             { token: "AT", token_type_hint: "access_token" },
         ])
+    })
+    it("revokes with the site's stored headers", async () => {
+        const { deps, stored } = makeDeps()
+        stored.set("https://a.com", { accessToken: "AT", expiresAt: 0 })
+        secure.set("raven.headers.https://a.com", JSON.stringify({ "X-Gate": "1" }))
+        await signOut("https://a.com", deps)
+        expect(vi.mocked(deps.post).mock.calls.map((call) => call[2])).toEqual([{ "X-Gate": "1" }])
     })
     it("is a no-op without tokens", async () => {
         const { deps } = makeDeps()

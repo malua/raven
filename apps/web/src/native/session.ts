@@ -1,19 +1,22 @@
 import { isRejectedExchange, refreshTokens, tokenStore, type StoredTokens } from "./auth"
 import { forgetBoot } from "./appBoot"
 import { pendingRelogin } from "./pending"
+import { siteHeaderStore, type SiteHeaders } from "./siteHeaders/store"
 import { setDefaultSite, type Site } from "./sites"
 
-export type ActiveSession = { site: Site; getToken: () => string }
+export type ActiveSession = { site: Site; getToken: () => string; headers: SiteHeaders }
 
 export type SessionDeps = {
     getTokens: (url: string) => Promise<StoredTokens | null>
-    refresh: (url: string, clientId: string) => Promise<StoredTokens>
+    getHeaders: (url: string) => Promise<SiteHeaders>
+    refresh: (url: string, clientId: string, headers: SiteHeaders) => Promise<StoredTokens>
     now: () => number
 }
 
 const defaultDeps: SessionDeps = {
     getTokens: (url) => tokenStore.get(url),
-    refresh: (url, clientId) => refreshTokens(url, clientId),
+    getHeaders: (url) => siteHeaderStore.get(url),
+    refresh: (url, clientId, headers) => refreshTokens(url, clientId, headers),
     now: () => Date.now(),
 }
 
@@ -26,7 +29,7 @@ const RETRY_MS = 30_000
 type Access = Pick<StoredTokens, "accessToken" | "expiresAt">
 const access = ({ accessToken, expiresAt }: StoredTokens): Access => ({ accessToken, expiresAt })
 
-let current: { site: Site; tokens: Access; deps: SessionDeps } | null = null
+let current: { site: Site; tokens: Access; headers: SiteHeaders; deps: SessionDeps } | null = null
 let timer: ReturnType<typeof setTimeout> | undefined
 type Refresh = "ok" | "rejected" | "unreachable"
 let refreshing: Promise<Refresh> | null = null
@@ -38,7 +41,7 @@ export const setSessionLostHandler = (fn: () => void) => { sessionLost = fn }
 export const setTokenRefreshedHandler = (fn: (token: string) => void) => { tokenRefreshed = fn }
 
 export const activeSession = (): ActiveSession | null =>
-    current ? { site: current.site, getToken: () => current!.tokens.accessToken } : null
+    current ? { site: current.site, getToken: () => current!.tokens.accessToken, headers: current.headers } : null
 
 const schedule = () => {
     clearTimeout(timer)
@@ -51,8 +54,8 @@ const schedule = () => {
 const refreshNow = (): Promise<Refresh> => {
     if (refreshing) return refreshing
     if (!current) return Promise.resolve("rejected")
-    const { site, deps } = current
-    refreshing = deps.refresh(site.url, site.clientId)
+    const { site, headers, deps } = current
+    refreshing = deps.refresh(site.url, site.clientId, headers)
         .then((tokens): Refresh => {
             if (current?.site.url === site.url) { current.tokens = access(tokens); schedule() }
             tokenRefreshed(tokens.accessToken)
@@ -73,7 +76,7 @@ export const startSession = async (site: Site, deps: SessionDeps = defaultDeps):
     endSession()
     const tokens = await deps.getTokens(site.url)
     if (!tokens) return null
-    current = { site, tokens: access(tokens), deps }
+    current = { site, tokens: access(tokens), headers: await deps.getHeaders(site.url), deps }
     if (tokens.expiresAt - deps.now() < EXPIRY_MARGIN_MS && (await refreshNow()) === "rejected") {
         current = null
         return "rejected"

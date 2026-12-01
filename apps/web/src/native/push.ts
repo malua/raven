@@ -5,6 +5,7 @@ import { inAppPath } from "./links"
 import { pendingPath } from "./pending"
 import { listenNative, nativePlatform, withPrefs } from "./platform"
 import { ravenShell } from "./shell"
+import { hasSiteHeaders, type SiteHeaders } from "./siteHeaders/store"
 import { loadSites, setDefaultSite, type Site } from "./sites"
 
 /** Site-scoped localStorage key of the FCM token this site is subscribed with. */
@@ -96,21 +97,22 @@ export const disableNativePush = async (keep = false): Promise<void> => {
 }
 
 /** Picker removal of a site that is not the active one: a fresh bearer, one native POST, best effort. */
-export const unsubscribeSitePush = async (site: Site, bearer?: string): Promise<void> => {
+export const unsubscribeSitePush = async (site: Site, bearer?: string, headers: SiteHeaders = {}): Promise<void> => {
     try {
         const key = pushTokenKey(site.url)
         const { value: token } = await withPrefs((p) => p.get({ key }))
         if (!token) return
         await withPrefs((p) => p.remove({ key }))
         // A caller that has already forgotten the tokens passes the bearer it kept.
-        const accessToken = bearer ?? (await refreshTokens(site.url, site.clientId)).accessToken
+        const accessToken = bearer ?? (await refreshTokens(site.url, site.clientId, headers)).accessToken
         const { CapacitorHttp } = await import("@capacitor/core")
         await CapacitorHttp.post({
             url: `${site.url}/api/method/raven.api.notification.unsubscribe`,
-            headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+            headers: { ...headers, Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
             data: { fcm_token: token },
             connectTimeout: 8000,
             readTimeout: 8000,
+            disableRedirects: hasSiteHeaders(headers),
         })
     } catch {
         // The token dies as an FCM zombie on the server; the site's sign-out follows anyway.

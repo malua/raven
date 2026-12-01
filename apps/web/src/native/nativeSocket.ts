@@ -3,7 +3,8 @@ import { socketDown, socketUp } from "./reachability"
 type Handler = (...args: unknown[]) => void
 type Handle = { remove: () => Promise<void> }
 
-export type Target = { url: string; namespace: string; origin: string }
+/** `headers`: the site's own request headers, sent on the handshake beside the bearer. */
+export type Target = { url: string; namespace: string; origin: string; headers: Record<string, string> }
 
 export type RavenSocketPlugin = {
     connect(options: Target & { token: string }): Promise<void>

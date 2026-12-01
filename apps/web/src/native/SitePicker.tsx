@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Trash2 } from "lucide-react"
+import { KeyRound, Trash2 } from "lucide-react"
 import { Button } from "@components/ui/button"
 import { Input } from "@components/ui/input"
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@components/ui/alert-dialog"
@@ -8,28 +8,33 @@ import { cn } from "@lib/utils"
 import { revokeTokens, signIn, tokenStore } from "./auth"
 import { subscribeNativeKeyboard } from "./keyboard"
 import { pendingNotice, pendingPath, pendingRelogin } from "./pending"
+import { failureText, PickerError } from "./pickerErrors"
 import { unsubscribeSitePush } from "./push"
-import { completeSite, forgetSite, loadSites, normalizeSiteUrl, probeSite, saveSite, setDefaultSite, wipeAccountData, wipeSiteData, type ProbeResult, type Site } from "./sites"
+import { probeWith, readTypedHeaders } from "./siteHeaders/check"
+import { SiteHeadersDialog } from "./siteHeaders/SiteHeadersDialog"
+import { SiteHeadersField } from "./siteHeaders/SiteHeadersField"
+import { keepSiteHeaders, siteHeaderStore, type SiteHeaders } from "./siteHeaders/store"
+import { completeSite, forgetSite, loadSites, normalizeSiteUrl, saveSite, setDefaultSite, wipeAccountData, wipeSiteData, type Site } from "./sites"
 import { versionAtLeast, versionMismatch } from "./version"
 import logo from "@raven/public/raven_logo.svg"
 
-type ProbeError = Exclude<ProbeResult, { site: Site }>["error"]
-/** A failure the picker words itself; anything else shows the thrown message as is. */
-class PickerError extends Error {
-    constructor(readonly kind: ProbeError | "no-address") { super(kind) }
-}
-
 const appVersion = async () => (await import("@capacitor/app")).App.getInfo().then((i) => i.version).catch(() => "0")
 
-/** Opens a saved site: silent when tokens exist, else the browser login. */
-const open = async (site: Site) => {
+/** Opens a site: silent when tokens exist, else the browser login. `typed`: the headers a site is added with. */
+const open = async (site: Site, typed?: SiteHeaders) => {
+    // Every request below goes through the gateway in front of the site, the token exchange included.
+    const headers = typed ?? await siteHeaderStore.get(site.url)
+    const from = site.url
     // A record without the site's client info is completed once, before it can open.
     if (!site.sitename || !site.clientId) {
         const result = await completeSite(site)
         if ("error" in result) throw new PickerError(result.error)
         site = result.site
     }
-    if (!(await tokenStore.get(site.url))) await signIn(site.url, site.clientId)
+    if (!(await tokenStore.get(site.url))) await signIn(site.url, site.clientId, headers)
+    // Kept only once signed in, so a failed sign-in leaves nothing of a site never added; and before the
+    // site itself, so a site is never saved without the headers it needs.
+    await keepSiteHeaders(site.url, headers, { typed: typed !== undefined, from })
     await saveSite(site)
     await setDefaultSite(site.url)
     const notice = await versionNotice(site)
@@ -48,15 +53,15 @@ const versionNotice = async (site: Site): Promise<VersionNotice | null> => {
     return null
 }
 
-// The trash button's width. A row with a logo slides by this much, and the logo plus its padding is
-// exactly that wide, so it tucks away at the row's left edge. A row without one gives up the width on
-// its right instead: sliding would clip the name.
+// The width of each action button, the headers and the trash. A row with a logo slides by one of
+// them, and the logo plus its padding is exactly that wide, so it tucks away at the row's left edge;
+// it gives up the other on its right. A row without one gives up both on its right: sliding would clip the name.
 const REVEAL_PX = 48
 
-/** One saved site. The trash hides behind the row until a swipe left slides the row aside. */
-const SiteRow = ({ site, revealed, disabled, onReveal, onOpen, onRemove }: {
+/** One saved site. Its actions hide behind the row until a swipe left slides the row aside. */
+const SiteRow = ({ site, revealed, disabled, onReveal, onOpen, onEditHeaders, onRemove }: {
     site: Site; revealed: boolean; disabled: boolean
-    onReveal: (revealed: boolean) => void; onOpen: () => void; onRemove: () => void
+    onReveal: (revealed: boolean) => void; onOpen: () => void; onEditHeaders: () => void; onRemove: () => void
 }) => {
     const card = useRef<HTMLDivElement>(null)
     // Only a favicon the site set for itself; Raven's own artwork is the app's logo already.
@@ -74,7 +79,7 @@ const SiteRow = ({ site, revealed, disabled, onReveal, onOpen, onRemove }: {
         // The first few pixels decide the axis, so a vertical scroll of the list never drags a row.
         if (d.horizontal === null && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) d.horizontal = Math.abs(dx) > Math.abs(dy)
         if (!d.horizontal) return
-        d.reveal = Math.min(1, Math.max(0, rest - dx / REVEAL_PX))
+        d.reveal = Math.min(1, Math.max(0, rest - dx / (2 * REVEAL_PX)))
         // data-dragging turns the transitions off, so the row follows the finger exactly.
         card.current.dataset.dragging = ""
         card.current.style.setProperty("--reveal", String(d.reveal))
@@ -91,17 +96,23 @@ const SiteRow = ({ site, revealed, disabled, onReveal, onOpen, onRemove }: {
 
     return (
         <li style={{ "--slot": `${REVEAL_PX}px` } as React.CSSProperties} className="relative shrink-0 overflow-hidden rounded-lg">
-            <button type="button" aria-label={_("Remove site")} aria-hidden={!revealed} tabIndex={revealed ? 0 : -1} disabled={disabled} onClick={onRemove}
-                className="absolute inset-y-0 right-0 flex w-[var(--slot)] items-center justify-end pe-1.5 text-ink-red-6">
-                {/* Hard against the right edge: the gap to the slid card is the wider one, so the icon reads as apart from the row. */}
-                <Trash2 className="size-5" />
-            </button>
+            <div aria-hidden={!revealed} className="absolute inset-y-0 right-0 flex">
+                <button type="button" aria-label={_("Request headers")} tabIndex={revealed ? 0 : -1} disabled={disabled} onClick={onEditHeaders}
+                    className="flex w-[var(--slot)] items-center justify-end pe-1.5 text-ink-gray-7">
+                    <KeyRound className="size-5" />
+                </button>
+                <button type="button" aria-label={_("Remove site")} tabIndex={revealed ? 0 : -1} disabled={disabled} onClick={onRemove}
+                    className="flex w-[var(--slot)] items-center justify-end pe-1.5 text-ink-red-6">
+                    {/* Hard against the right edge, apart from the key: the action that loses everything stands alone. */}
+                    <Trash2 className="size-5" />
+                </button>
+            </div>
             <div ref={card} onTouchStart={onTouchStart} onTouchMove={onTouchMove} onTouchEnd={onTouchEnd} onTouchCancel={onTouchEnd}
                 // --reveal runs from 0 closed to 1 open; the slide reads it.
                 style={{ "--reveal": rest } as React.CSSProperties}
                 // A touch lights the whole row.
                 className={cn("relative flex items-center rounded-lg bg-surface-gray-2 duration-200 ease-out has-[button:active]:bg-surface-gray-3 data-[dragging]:transition-none",
-                    logoUrl ? "-translate-x-[calc(var(--reveal)*var(--slot))] transition-[translate]" : "me-[calc(var(--reveal)*var(--slot))] transition-[margin]")}>
+                    logoUrl ? "-translate-x-[calc(var(--reveal)*var(--slot))] me-[calc(var(--reveal)*var(--slot))] transition-[translate,margin]" : "me-[calc(var(--reveal)*2*var(--slot))] transition-[margin]")}>
                 {/* A tap on a row that is slid aside puts it back; only a resting row opens its site. */}
                 <button type="button" disabled={disabled} onClick={() => (revealed ? onReveal(false) : onOpen())}
                     className={cn("flex min-w-0 flex-1 items-center gap-3 rounded-lg py-3 pe-3 text-left", logoUrl ? "ps-2" : "ps-3")}>
@@ -119,17 +130,23 @@ const SiteRow = ({ site, revealed, disabled, onReveal, onOpen, onRemove }: {
 export const SitePicker = () => {
     const [sites, setSites] = useState<Site[]>([])
     const [url, setUrl] = useState("")
+    // The new site's own request headers as typed; null while the field is folded away.
+    const [headersText, setHeadersText] = useState<string | null>(null)
     const [busy, setBusy] = useState<string | null>(null)
-    // Shown in a dialog: a kind the picker words itself, or a thrown message as is, and which action failed.
-    const [error, setError] = useState<{ error: PickerError | string; adding: boolean } | null>(null)
+    // Shown in a dialog, with the action that failed: "add", or the url of the site that failed to open.
+    const [error, setError] = useState<{ message: string; key: string } | null>(null)
+    const failedSite = error && sites.find((s) => s.url === error.key)
+    // Opened only once the error dialog has closed: its focus going back to the row would dismiss the editor.
+    const [editAfterError, setEditAfterError] = useState<Site | null>(null)
     const [removing, setRemoving] = useState<Site | null>(null)
+    const [editing, setEditing] = useState<Site | null>(null)
     // A share that arrived with no site open waits for one: the list says where a tap will send it.
     const [sharing, setSharing] = useState(false)
     // shareIn is imported here, not at the top: boot loads this file, and shareIn reaches into the app's modules.
     useEffect(() => {
         Promise.all([pendingPath.peek(), import("./shareIn")]).then(([path, m]) => setSharing(path === m.SHARE_TARGET_PATH)).catch(() => { })
     }, [])
-    // One row shows its trash at a time.
+    // One row shows its actions at a time.
     const [revealed, setRevealed] = useState<string | null>(null)
     // The page never resizes for the keyboard, so the column makes room for it itself.
     const [keyboard, setKeyboard] = useState(0)
@@ -152,7 +169,7 @@ export const SitePicker = () => {
         try {
             await action()
         } catch (e) {
-            setError({ error: e instanceof PickerError ? e : String((e as { message?: string })?.message ?? e), adding: key === "add" })
+            setError({ message: failureText(e), key })
         } finally {
             setBusy(null)
         }
@@ -161,9 +178,8 @@ export const SitePicker = () => {
     const addSite = () => run("add", async () => {
         const origin = normalizeSiteUrl(url)
         if (!origin) throw new PickerError("no-address")
-        const result = await probeSite(origin)
-        if ("error" in result) throw new PickerError(result.error)
-        await open(result.site)
+        const typed = readTypedHeaders(headersText ?? "")
+        await open(await probeWith(origin, typed), typed)
     })
 
     const remove = (site: Site) => run(site.url, async () => {
@@ -171,12 +187,13 @@ export const SitePicker = () => {
         setRevealed(null)
         // Everything local goes first and at once: a site that has stopped answering must not hold the picker.
         const tokens = await tokenStore.get(site.url)
+        const headers = await siteHeaderStore.get(site.url)
         await tokenStore.remove(site.url)
         await forgetSite(site.url)
         await wipeSiteData(site.url)
         setSites(await loadSites())
         // The site's side runs on unawaited. The unsubscribe needs the bearer, so it goes before the revoke.
-        if (tokens) void unsubscribeSitePush(site, tokens.accessToken).then(() => revokeTokens(site.url, tokens))
+        if (tokens) void unsubscribeSitePush(site, tokens.accessToken, headers).then(() => revokeTokens(site.url, tokens, headers))
     })
 
     return (
@@ -192,15 +209,17 @@ export const SitePicker = () => {
                 </h1>
                 {sites.length === 0 && <p className="text-p-base text-ink-gray-6">{_("Sign in to your team's site.")}</p>}
             </div>
-            {sites.length > 0 && (
+            {sites.length > 0 && !(headersText !== null && keyboard > 0) && (
                 <section className="flex flex-col gap-2">
                     {/* Capped at four and a half rows, the half hinting at more, so the form stays on screen and in reach.
-                        19.5rem is the rest of the column with its bottom padding; the top inset and the keyboard come out too. */}
-                    <ul className="flex flex-col gap-2 max-h-[min(20.5rem,calc(100dvh-var(--keyboard)-var(--inset-top)-19.5rem))] overflow-y-auto overscroll-contain scroll-fade">
+                        19.5rem is the rest of the column with its bottom padding, 28rem with the headers field open;
+                        the top inset and the keyboard come out too. Typing headers with the keyboard up, the list steps aside. */}
+                    <ul className={cn("flex flex-col gap-2 overflow-y-auto overscroll-contain scroll-fade",
+                        headersText === null ? "max-h-[min(20.5rem,calc(100dvh-var(--keyboard)-var(--inset-top)-19.5rem))]" : "max-h-[min(20.5rem,calc(100dvh-var(--keyboard)-var(--inset-top)-28rem))]")}>
                         {sites.map((site) => (
                             <SiteRow key={site.url} site={site} revealed={revealed === site.url} disabled={busy !== null}
                                 onReveal={(on) => setRevealed(on ? site.url : null)}
-                                onOpen={() => run(site.url, () => open(site))} onRemove={() => setRemoving(site)} />
+                                onOpen={() => run(site.url, () => open(site))} onEditHeaders={() => { setRevealed(null); setEditing(site) }} onRemove={() => setRemoving(site)} />
                         ))}
                     </ul>
                     {/* The form below is a second way in, not part of the list. */}
@@ -210,30 +229,33 @@ export const SitePicker = () => {
                 </section>
             )}
             <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); addSite() }}>
-                <label htmlFor="site-url" className="text-sm text-ink-gray-6">{_("Site address")}</label>
+                <div className="flex items-center justify-between">
+                    <label htmlFor="site-url" className="text-sm text-ink-gray-6">{_("Site address")}</label>
+                    {/* Folded away: most sites need none, and the ones that do say so to their admin. */}
+                    <button type="button" className="text-sm text-ink-gray-5" onClick={() => setHeadersText(headersText === null ? "" : null)}>
+                        {headersText === null ? _("Request headers") : _("No request headers")}
+                    </button>
+                </div>
                 {/* type="text": a type="url" input rejects a bare host; normalizeSiteUrl adds the scheme. */}
                 <Input id="site-url" type="text" inputMode="url" inputSize="lg" placeholder="yourcompany.frappe.cloud" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                     value={url} onChange={(e) => setUrl(e.target.value)} />
+                {headersText !== null && <SiteHeadersField id="site-headers" value={headersText} onChange={setHeadersText} autoFocus />}
                 <Button type="submit" variant="solid" size="lg" loading={busy === "add"} loadingText={_("Connecting…")}>{_("Add site")}</Button>
             </form>
             <AlertDialog open={error !== null} onOpenChange={(o) => { if (!o) setError(null) }}>
-                <AlertDialogContent>
+                <AlertDialogContent onCloseAutoFocus={(e) => { if (!editAfterError) return; e.preventDefault(); setEditing(editAfterError); setEditAfterError(null) }}>
                     <AlertDialogHeader>
-                        <AlertDialogTitle className="text-xl font-semibold">{error?.adding ? _("Couldn't add site") : _("Couldn't open site")}</AlertDialogTitle>
-                        <AlertDialogDescription>
-                            {typeof error?.error === "string" && error.error}
-                            {error?.error instanceof PickerError && error.error.kind === "no-address" && _("Enter a site address.")}
-                            {error?.error instanceof PickerError && error.error.kind === "unreachable" && _("Could not reach this site.")}
-                            {error?.error instanceof PickerError && error.error.kind === "not-raven" && _("This does not look like a Raven site.")}
-                            {error?.error instanceof PickerError && error.error.kind === "site-too-old" && _("This site runs an older Raven. Ask its admin to update.")}
-                            {error?.error instanceof PickerError && error.error.kind === "no-client" && _("This site has no OAuth client for the app. Ask its admin to set one up in Raven Settings.")}
-                        </AlertDialogDescription>
+                        <AlertDialogTitle className="text-xl font-semibold">{error?.key === "add" ? _("Couldn't add site") : _("Couldn't open site")}</AlertDialogTitle>
+                        <AlertDialogDescription>{error?.message}</AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
+                        {/* The swipe actions need a gesture; this is the other way to a site's headers, at the moment they matter. */}
+                        {failedSite && <Button type="button" variant="subtle" size="md" onClick={() => { setEditAfterError(failedSite); setError(null) }}>{_("Request headers")}</Button>}
                         <AlertDialogCancel>{_("OK")}</AlertDialogCancel>
                     </AlertDialogFooter>
                 </AlertDialogContent>
             </AlertDialog>
+            <SiteHeadersDialog site={editing} onClose={() => setEditing(null)} />
             <AlertDialog open={removing !== null} onOpenChange={(o) => { if (!o) setRemoving(null) }}>
                 <AlertDialogContent>
                     <AlertDialogHeader>

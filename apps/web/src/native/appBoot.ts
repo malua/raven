@@ -1,6 +1,7 @@
-import { siteFetch, siteKey, siteToken, siteUrl } from "@lib/site"
+import { siteFetch, siteHeaders, siteKey, siteToken, siteUrl } from "@lib/site"
 import { setSessionUser } from "@lib/sessionUser"
 import { loadTranslations } from "@lib/translations"
+import { hasSiteHeaders } from "./siteHeaders/store"
 
 const CACHE_KEY = "raven-boot-cache"
 // A site rebuilding its boot after a logout can take seconds; a dead network is shown at SLOW_BOOT_MS long before this.
@@ -38,7 +39,7 @@ const statusOf = (httpStatus: number): BootStatus =>
 const nativeStatus = async (): Promise<number> => {
     try {
         const { CapacitorHttp } = await import("@capacitor/core")
-        const res = await CapacitorHttp.get({ url: siteUrl("/api/method/raven.api.native.boot"), headers: { Authorization: `Bearer ${siteToken()}` }, connectTimeout: 8000, readTimeout: 8000 })
+        const res = await CapacitorHttp.get({ url: siteUrl("/api/method/raven.api.native.boot"), headers: { ...siteHeaders(), Authorization: `Bearer ${siteToken()}` }, connectTimeout: 8000, readTimeout: 8000, disableRedirects: hasSiteHeaders(siteHeaders()) })
         return res.status
     } catch {
         return 0

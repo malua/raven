@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { bootFromCache, forgetBoot, loadBoot } from "./appBoot"
 
-const native = vi.hoisted(() => ({ status: 0 }))
-vi.mock("@capacitor/core", () => ({ CapacitorHttp: { get: async () => { if (!native.status) throw new Error("connect"); return { status: native.status, data: "" } } } }))
+const native = vi.hoisted(() => ({ status: 0, options: null as unknown }))
+vi.mock("@capacitor/core", () => ({
+    CapacitorHttp: { get: async (options: unknown) => { native.options = options; if (!native.status) throw new Error("connect"); return { status: native.status, data: "" } } },
+}))
 import { setActiveSite, siteKey, _resetActiveSite } from "@lib/site"
 import { clearSessionUser, sessionUser } from "@lib/sessionUser"
 
@@ -58,6 +60,16 @@ describe("loadBoot", () => {
         expect(await loadBoot()).toBe("maintenance")
         native.status = 401
         expect(await loadBoot()).toBe("unauthorized")
+        native.status = 0
+        vi.unstubAllGlobals()
+    })
+    it("reads that status with the site's own headers, never following a redirect with them", async () => {
+        setActiveSite("https://a.com", () => "AT", { "X-Gate": "1" })
+        vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("cors"))
+        vi.stubGlobal("navigator", { onLine: true })
+        native.status = 503
+        await loadBoot()
+        expect(native.options).toMatchObject({ headers: { "X-Gate": "1", Authorization: "Bearer AT" }, disableRedirects: true })
         native.status = 0
         vi.unstubAllGlobals()
     })

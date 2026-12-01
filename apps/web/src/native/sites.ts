@@ -1,4 +1,5 @@
 import { withPrefs } from "./platform"
+import { hasSiteHeaders, siteHeaderStore, type SiteHeaders } from "./siteHeaders/store"
 import { MIN_SITE_VERSION, versionAtLeast } from "./version"
 
 export type Site = {
@@ -33,13 +34,14 @@ export const normalizeSiteUrl = (input: string): string | null => {
 }
 
 type JsonResponse = { status: number; data: unknown; url?: string }
-export type GetJson = (url: string) => Promise<JsonResponse>
+export type GetJson = (url: string, headers: SiteHeaders) => Promise<JsonResponse>
 
 // Native request: no CORS, so a site older than the CORS hook still answers,
-// and the failure reads as "too old" instead of a blocked fetch.
-const nativeGetJson: GetJson = async (url) => {
+// and the failure reads as "too old" instead of a blocked fetch. A site's own headers never follow a
+// redirect, which could lead anywhere: such a site is added under the address that answers.
+const nativeGetJson: GetJson = async (url, headers) => {
     const { CapacitorHttp } = await import("@capacitor/core")
-    const res = await CapacitorHttp.get({ url, connectTimeout: 8000, readTimeout: 8000 })
+    const res = await CapacitorHttp.get({ url, headers, connectTimeout: 8000, readTimeout: 8000, disableRedirects: hasSiteHeaders(headers) })
     return { status: res.status, data: res.data, url: res.url }
 }
 
@@ -50,13 +52,14 @@ type ClientInfo = { client_id?: string | null; raven_version?: string; min_app_v
 // 404 and 417 are Frappe's answers for a method it does not know.
 const isUnknownMethod = (status: number) => status === 404 || status === 417
 
-export const probeSite = async (url: string, getJson: GetJson = nativeGetJson, { checkBoot = true } = {}): Promise<ProbeResult> => {
+/** `headers`: the site's own, which a gateway in front of it wants before anything reaches the site. */
+export const probeSite = async (url: string, getJson: GetJson = nativeGetJson, { checkBoot = true, headers = {} as SiteHeaders } = {}): Promise<ProbeResult> => {
     // The app boots from this method after sign-in: a Raven without it would fail only then.
     // A guest gets 403 where it exists; a check that gets no answer is left to the boot.
-    const boot = checkBoot ? getJson(`${url}/api/method/raven.api.native.boot`).catch(() => null) : null
+    const boot = checkBoot ? getJson(`${url}/api/method/raven.api.native.boot`, headers).catch(() => null) : null
     let res: JsonResponse
     try {
-        res = await getJson(`${url}/api/method/raven.api.raven_mobile.get_client_id`)
+        res = await getJson(`${url}/api/method/raven.api.raven_mobile.get_client_id`, headers)
     } catch {
         return { error: "unreachable" }
     }
@@ -118,6 +121,7 @@ export const wipeAccountData = async (url: string) => {
 
 export const wipeSiteData = async (url: string) => {
     await wipeAccountData(url)
+    await siteHeaderStore.remove(url)
     await import("./push").then((m) => m.forgetPushPreference(url)).catch(() => { })
 }
 
@@ -129,7 +133,7 @@ export const forgetSite = async (url: string) => {
 /** Re-probes an open site and saves what changed; a guest call, so nothing is lost when it fails. */
 /** Completes a record saved without the site's client info, as the shell app's are: it shares this app's id and storage. */
 export const completeSite = async (site: Site, getJson: GetJson = nativeGetJson): Promise<ProbeResult> => {
-    const result = await probeSite(site.url, getJson)
+    const result = await probeSite(site.url, getJson, { headers: await siteHeaderStore.get(site.url) })
     // A site that answers from another origin (apex → www) is saved under it; the entry it was opened from would be a second row.
     if ("site" in result && result.site.url !== site.url) await forgetSite(site.url)
     return result
@@ -137,7 +141,7 @@ export const completeSite = async (site: Site, getJson: GetJson = nativeGetJson)
 
 export const refreshSite = async (site: Site, getJson: GetJson = nativeGetJson) => {
     // The open site already booted.
-    const result = await probeSite(site.url, getJson, { checkBoot: false })
+    const result = await probeSite(site.url, getJson, { checkBoot: false, headers: await siteHeaderStore.get(site.url) })
     if ("error" in result) return
     const fresh = { ...site, name: result.site.name, logo: result.site.logo, ravenVersion: result.site.ravenVersion, minAppVersion: result.site.minAppVersion }
     if (JSON.stringify(fresh) !== JSON.stringify(site)) await saveSite(fresh)
