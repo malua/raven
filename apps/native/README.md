@@ -122,6 +122,11 @@ Settings, a public file), and nothing otherwise: Raven's own artwork is the app'
   only accepts a socket whose `Origin` is the site and calls the site back on that origin,
   which a WebView cannot send; the native client sets `Origin`, `Authorization`, and
   `X-Frappe-Site-Name` itself. `VITE_SOCKET_PORT` applies to plain-http benches only.
+  The socket outlives a page load: a page of the same site and session gets the live one
+  back, or the one still dialing; another session (the site removed and added again, a new
+  sign-in) or a dead socket gets a new client. The client it replaces stays open, silenced,
+  until the new one has connected: the realtime server drops a site's namespace when its
+  last socket leaves, and a socket still signing in at that moment never receives an event.
 - Local bench on the emulator: `adb reverse tcp:8004 tcp:8004` and `tcp:9004`, then add the
   site as `http://127.0.0.1:8004`. The socket server calls the site back on the origin the
   client sends: `10.0.2.2` is not routable from the host, and the bench's Node resolves
