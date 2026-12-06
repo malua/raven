@@ -1,4 +1,4 @@
-import { siteUrl } from '@lib/site'
+import { fileSrc } from '@hooks/useFileSrc'
 import { useState, useMemo } from 'react'
 import { ListView, type ListViewColumnMeta, type SortingState } from '@components/ui/list-view'
 import type { ColumnDef } from '@tanstack/react-table'
@@ -112,7 +112,7 @@ export const Emojis = () => {
             cell: ({ row }) => (
                 <div className='flex items-center gap-2 min-w-0'>
                     <img
-                        src={siteUrl(row.original.image)}
+                        src={fileSrc(row.original.image)}
                         alt={row.original.emoji_name}
                         className='w-8 h-8 rounded-md object-contain object-center shrink-0'
                     />

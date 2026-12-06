@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { completeSite, forgetSite, getDefaultSite, loadSites, normalizeSiteUrl, probeSite, refreshSite, saveSite, setDefaultSite, wipeSiteData, type Site } from "./sites"
+import { secure } from "./testing/secureStorage"
 
 const { prefs } = vi.hoisted(() => ({ prefs: new Map<string, string>() }))
 vi.mock("@capacitor/preferences", () => ({
@@ -11,6 +12,12 @@ vi.mock("@capacitor/preferences", () => ({
         then: () => { throw new Error("Preferences.then() is not implemented") },
     },
 }))
+
+vi.mock("capacitor-secure-storage-plugin", () => import("./testing/secureStorage"))
+afterEach(() => secure.clear())
+
+const httpGet = vi.hoisted(() => vi.fn(async () => ({ status: 503, data: null, url: "" })))
+vi.mock("@capacitor/core", () => ({ CapacitorHttp: { get: httpGet } }))
 
 const clearMediaCache = vi.hoisted(() => vi.fn(async () => { }))
 vi.mock("./download", () => ({ clearMediaCache }))
@@ -70,8 +77,22 @@ describe("probeSite", () => {
         const getJson = answer(good, 200, "https://www.a.com/api/method/raven.api.raven_mobile.get_client_id")
         const result = await probeSite("https://a.com", getJson)
         expect(result).toEqual({ site: { url: "https://www.a.com", name: "Acme", sitename: "a.com", clientId: "C", logo: "/files/logo.png", ravenVersion: "3.1.0", minAppVersion: "2.0.0" } })
-        expect(getJson).toHaveBeenCalledWith("https://a.com/api/method/raven.api.raven_mobile.get_client_id")
-        expect(getJson).toHaveBeenCalledWith("https://a.com/api/method/raven.api.native.boot")
+        expect(getJson).toHaveBeenCalledWith("https://a.com/api/method/raven.api.raven_mobile.get_client_id", {})
+        expect(getJson).toHaveBeenCalledWith("https://a.com/api/method/raven.api.native.boot", {})
+    })
+    it("follows redirects natively as before, but never with the site's own headers", async () => {
+        httpGet.mockClear()
+        await probeSite("https://a.com")
+        await probeSite("https://b.com", undefined, { headers: { "X-Gate": "1" } })
+        const options = httpGet.mock.calls.map((call) => (call as unknown as [{ url: string; disableRedirects: boolean }])[0])
+        expect(options.filter((o) => o.url.startsWith("https://a.com")).every((o) => !o.disableRedirects)).toBe(true)
+        expect(options.filter((o) => o.url.startsWith("https://b.com")).every((o) => o.disableRedirects)).toBe(true)
+    })
+    it("sends the site's own headers with both checks", async () => {
+        const getJson = answer(good)
+        const headers = { "CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "secret" }
+        await probeSite("https://a.com", getJson, { headers })
+        expect(getJson.mock.calls.map((call: unknown[]) => call[1])).toEqual([headers, headers])
     })
     it("reports a site without the mobile API as too old", async () => {
         expect(await probeSite("https://old.com", vi.fn(async () => ({ status: 404, data: null })))).toEqual({ error: "site-too-old" })
@@ -118,6 +139,12 @@ describe("refreshSite", () => {
         await refreshSite(old, getJson)
         expect((await loadSites())[0]).toMatchObject({ url: "https://a.com", name: "Acme", logo: "/assets/raven/raven_logo.svg", ravenVersion: "3.1.0" })
     })
+    it("probes with the site's stored headers", async () => {
+        secure.set("raven.headers.https://a.com", JSON.stringify({ "X-Gate": "1" }))
+        const getJson = vi.fn(async () => ({ status: 503, data: null }))
+        await refreshSite(site("https://a.com"), getJson)
+        expect(getJson).toHaveBeenCalledWith("https://a.com/api/method/raven.api.raven_mobile.get_client_id", { "X-Gate": "1" })
+    })
 })
 
 describe("completeSite", () => {
@@ -144,13 +171,16 @@ describe("completeSite", () => {
 })
 
 describe("wipeSiteData", () => {
-    it("removes that site's scoped keys and database, and nothing of another site", async () => {
+    it("removes that site's scoped keys, database and headers, and nothing of another site", async () => {
         const store = new Map([["https://a.com|raven-boot-cache", "1"], ["https://a.com|app-cache", "2"], ["https://a.company.com|raven-draft", "3"], ["raven-theme", "dark"]])
         const local = { removeItem: (key: string) => { store.delete(key) } }
         vi.stubGlobal("localStorage", new Proxy(local, { ownKeys: () => [...store.keys()], getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }) }))
         const deleteDatabase = vi.fn()
         vi.stubGlobal("indexedDB", { deleteDatabase })
+        secure.set("raven.headers.https://a.com", "{}")
+        secure.set("raven.headers.https://a.company.com", "{}")
         await wipeSiteData("https://a.com")
+        expect([...secure.keys()]).toEqual(["raven.headers.https://a.company.com"])
         expect([...store.keys()]).toEqual(["https://a.company.com|raven-draft", "raven-theme"])
         expect(deleteDatabase).toHaveBeenCalledWith("https://a.com|RavenDB")
         expect(clearMediaCache).toHaveBeenCalled()

@@ -62,7 +62,7 @@ const boot = async () => {
     // A dead session signs the same site in again rather than dropping to the picker.
     setSessionLostHandler(() => { reloginAt(session.site.url) })
     // Storage keys and URLs are scoped from here on; boot needs the token.
-    setActiveSite(session.site.url, session.getToken)
+    setActiveSite(session.site.url, session.getToken, session.headers)
     // Site files load through the media proxy, which turns everything away until it has the session.
     const mediaSession = import("./media").then((m) => m.setMediaSession(session.getToken())).catch(() => { })
     // With a cached boot the app opens at once, and the site's answer lands behind it.
@@ -75,11 +75,11 @@ const boot = async () => {
     }
     // Loaded only now: App's module graph reads boot and scoped storage keys at import.
     const { default: App } = await import("../App")
-    const socket = new NativeSocket({ url: socketUrl(session.site.url), namespace: session.site.sitename, origin: session.site.url }, session.getToken)
+    const socket = new NativeSocket({ url: socketUrl(session.site.url), namespace: session.site.sitename, origin: session.site.url, headers: session.headers }, session.getToken)
     setTokenRefreshedHandler((token) => { socket.setToken(token); void import("./media").then((m) => m.setMediaSession(token)) })
     socket.start().catch(() => { })
     await Promise.all([mediaSession, translationsReady()])
-    render(<App native={{ url: session.site.url, siteName: session.site.sitename, getToken: session.getToken, onRequestError, socket: socket as unknown as FrappeConfig["socket"] }} />)
+    render(<App native={{ url: session.site.url, siteName: session.site.sitename, getToken: session.getToken, headers: session.headers, onRequestError, socket: socket as unknown as FrappeConfig["socket"] }} />)
     initNativePush()
     // An app opened from the cache still answers to a revoked session.
     if (cached) void fresh.then((status) => { if (status === "unauthorized") void reloginAt(session.site.url) })

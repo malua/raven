@@ -66,6 +66,12 @@ public class RavenDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloa
         }
     }
 
+    // The page's headers (the bearer, the site's own) never follow a redirect off the site.
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.keepingSiteHeaders(from: task.originalRequest))
+    }
+
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let id = task.taskDescription else { return }
         let entry = lock.withLock { () -> (task: URLSessionDownloadTask, call: CAPPluginCall, target: URL)? in

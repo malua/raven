@@ -15,6 +15,7 @@ public class RavenMediaPlugin extends Plugin {
     public void setSession(PluginCall call) {
         RavenMediaHandler.origin = call.getString("origin", "");
         RavenMediaHandler.token = call.getString("token", "");
+        RavenMediaHandler.headers = SiteRequest.headers(call.getObject("headers"));
         call.resolve();
     }
 

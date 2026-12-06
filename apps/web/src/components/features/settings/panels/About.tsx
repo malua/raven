@@ -8,7 +8,7 @@ import {
 } from "@components/ui/settings-dialog"
 import { Separator } from "@components/ui/separator"
 import _ from "@lib/translate"
-import { siteUrl } from "@lib/site"
+import { fileSrc } from "@hooks/useFileSrc"
 // Bundled, because the app is not served from the site that holds this file.
 import ravenLogo from "@raven/public/raven_logo.svg"
 
@@ -85,7 +85,7 @@ export const About = () => {
                 <Separator />
 
                 {/* The Frappe app's own artwork, which only the site has. */}
-                <img src={siteUrl("/assets/frappe/images/frappe-comp-logo.svg")} alt="Frappe" className="h-5 w-auto self-start dark:invert" />
+                <img src={fileSrc("/assets/frappe/images/frappe-comp-logo.svg")} alt="Frappe" className="h-5 w-auto self-start dark:invert" />
             </SettingsPanelContent>
         </>
     )
